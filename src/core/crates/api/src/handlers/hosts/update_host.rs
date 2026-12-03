@@ -27,10 +27,16 @@ pub struct UpdateHostRequest {
     #[schema(value_type = i16)]
     pub adm_status: AdmStatus,
     pub labels: serde_json::Value,
-    /// Omit to keep the current assignment; send null to remove it.
-    pub monitored_by: Option<Option<Uuid>>,
-    #[serde(default)]
-    pub sticky_monitored_by: Option<bool>,
+    /// Omit to keep the current assignment. Send `null` or `"auto"` to remove it.
+    /// Send `{"sticky":{"node_uuid":"..."}}` to assign an active node and keep it there.
+    pub monitoring: Option<Option<Monitoring>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Monitoring {
+    Auto,
+    Sticky { node_uuid: Uuid },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -79,24 +85,32 @@ pub async fn update_host(
 
     let client = state.db_pool.get().await.ctx("get database connection")?;
 
-    // check if monitoring payload id not null
-    if let Some(Some(node_id)) = payload.monitored_by {
-        // check active node
-        let active_node = client
-            .query_opt(
-                "SELECT node_id FROM cluster_nodes WHERE node_id = $1 AND op_status = 1",
-                &[&node_id],
-            )
-            .await
-            .ctx("validate monitored node")?;
+    let monitoring = match payload.monitoring {
+        None => None,
+        Some(None) | Some(Some(Monitoring::Auto)) => Some((None, false)),
+        Some(Some(Monitoring::Sticky { node_uuid })) => {
+            let active_node = client
+                .query_opt(
+                    "SELECT node_id FROM cluster_nodes WHERE node_id = $1 AND op_status = 1",
+                    &[&node_uuid],
+                )
+                .await
+                .ctx("validate monitored node")?;
 
-        // return when node is none/null
-        if active_node.is_none() {
-            return Err(ResponseError::from_status(StatusCode::BAD_REQUEST)
-                .with_title("Invalid monitored node")
-                .with_detail(format!("Node {} is not active", node_id)));
+            let Some(node) = active_node else {
+                return Err(ResponseError::from_status(StatusCode::BAD_REQUEST)
+                    .with_title("Invalid monitored node")
+                    .with_detail(format!("Node {} is not active", node_uuid)));
+            };
+
+            let node_id = node.try_get::<_, Uuid>("node_id").map_err(|_| {
+                ResponseError::from_status(StatusCode::BAD_REQUEST)
+                    .with_title("node_id failed to parse")
+            })?;
+
+            Some((Some(node_id), true))
         }
-    }
+    };
 
     let mut query = DbQuery::update();
     query
@@ -116,18 +130,10 @@ pub async fn update_host(
         .value(Hosts::Labels, payload.labels)
         .value(Hosts::LastUpdated, chrono::Utc::now());
 
-    match payload.monitored_by {
-        Some(monitored_by) => {
-            query.value(Hosts::MonitoredBy, monitored_by).value(
-                Hosts::StickyMonitoredBy,
-                monitored_by.is_some() && payload.sticky_monitored_by.unwrap_or(false),
-            );
-        }
-        None => {
-            if let Some(sticky_monitored_by) = payload.sticky_monitored_by {
-                query.value(Hosts::StickyMonitoredBy, sticky_monitored_by);
-            }
-        }
+    if let Some((monitored_by, sticky_monitored_by)) = monitoring {
+        query
+            .value(Hosts::MonitoredBy, monitored_by)
+            .value(Hosts::StickyMonitoredBy, sticky_monitored_by);
     }
 
     let (sql, values) = query.build_postgres(PostgresQueryBuilder);

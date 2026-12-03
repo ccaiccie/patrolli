@@ -4,18 +4,18 @@ description: A sticky host stays assigned to its selected node during cluster re
 
 # Sticky host
 
-A sticky host is a host that stays assigned to a specific logical node in a backend cluster. Set `sticky_monitored_by` to `true` when the host must not be moved by the cluster balancer.
+A sticky host is a host that stays assigned to a specific logical node in a backend cluster. Use the `monitoring` payload to choose automatic assignment or pin the host to a node.
 
 Sticky hosts are useful when a host must always be monitored by a particular node because of network access, locality, or another operational requirement.
 
 ## How it works
 
-The host assignment is stored in `monitored_by`, which contains the node UUID. The `sticky_monitored_by` flag controls whether the cluster balancer may change that assignment.
+The host assignment is stored in `monitored_by`, which contains the node UUID. The `sticky_monitored_by` flag controls whether the cluster balancer may change that assignment. The API exposes both fields in responses, but accepts them through the `monitoring` field in create and update requests.
 
-| `sticky_monitored_by` | Balancer behavior |
+| `monitoring` | Balancer behavior |
 |---|---|
-| `false` | The host can be distributed, rebalanced, or moved during failover. |
-| `true` | The host is excluded from automatic balancing and remains assigned to its node UUID. |
+| `auto` | The host is left for automatic assignment and may be moved by the cluster balancer. |
+| `sticky` with `node_uuid` | The host is assigned to the active node and excluded from automatic balancing. |
 
 When an active node fails in an active-standby deployment, the standby takes over the same logical `node_id`. The host does not change its `monitored_by` value; monitoring continues through the standby process after it becomes active.
 
@@ -23,7 +23,7 @@ If the host's node has no standby that can take over the same `node_id`, a stick
 
 ## Assign a sticky host
 
-With the backend, set both the node assignment and the sticky flag through the Hosts API:
+With the backend, set `monitoring` to the `sticky` variant through the Hosts API. The node must be active:
 
 ```http
 POST /api/v1/hosts
@@ -34,8 +34,11 @@ POST /api/v1/hosts
   "name": "router-office",
   "adm_status": 1,
   "labels": {},
-  "monitored_by": "019bcb00-2fee-70a2-b151-3b1c2de7d947",
-  "sticky_monitored_by": true
+  "monitoring": {
+    "sticky": {
+      "node_uuid": "019bcb00-2fee-70a2-b151-3b1c2de7d947"
+    }
+  }
 }
 ```
 
@@ -45,22 +48,31 @@ To make an existing host sticky, send the same fields to:
 PUT /api/v1/hosts/{host_id}
 ```
 
-The `monitored_by` field can be omitted on an update to keep the current assignment. The node must be active when a new node UUID is assigned.
+For an update, omit `monitoring` to keep the current assignment. The node must be active when a new node UUID is assigned.
 
 ## Remove the sticky assignment
 
-To remove the host assignment, set `monitored_by` to `null`:
+To remove the host assignment, set `monitoring` to `null` or use the `auto` variant:
 
 ```json
 {
   "name": "router-office",
   "adm_status": 1,
   "labels": {},
-  "monitored_by": null
+  "monitoring": null
 }
 ```
 
-Removing the assignment also resets `sticky_monitored_by` to `false`. An unassigned host can be assigned again automatically by the cluster balancer on a later cycle.
+Removing the assignment also resets `sticky_monitored_by` to `false`. An unassigned host can be assigned again automatically by the cluster balancer on a later cycle. The `auto` payload is:
+
+```json
+{
+  "name": "router-office",
+  "adm_status": 1,
+  "labels": {},
+  "monitoring": "auto"
+}
+```
 
 ## When to use it
 

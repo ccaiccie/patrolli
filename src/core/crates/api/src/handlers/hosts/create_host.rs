@@ -23,10 +23,9 @@ pub struct CreateHostRequest {
     #[schema(default = default_adm_status, value_type = i16)]
     pub adm_status: AdmStatus,
     pub labels: serde_json::Value,
-    pub monitored_by: Option<Uuid>,
-    #[serde(default)]
-    #[schema(default = false)]
-    pub sticky_monitored_by: bool,
+    /// Omit or use `"auto"` for automatic assignment. Use `{"sticky":{"node_uuid":"..."}}`
+    /// to assign the host to an active node and keep it there.
+    pub monitoring: Option<Monitoring>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -40,6 +39,13 @@ pub struct CreateHostResponse {
     pub last_updated: DateTime<Utc>,
     pub monitored_by: Option<Uuid>,
     pub sticky_monitored_by: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Monitoring {
+    Auto,
+    Sticky { node_uuid: Uuid },
 }
 
 /// Create a new host
@@ -73,19 +79,29 @@ pub async fn create_host(
 
     let tx = client.transaction().await.ctx("start transaction")?;
 
-    if let Some(node_id) = payload.monitored_by {
+    let mut monitored_by: Option<Uuid> = None;
+    let mut sticky_monitored_by: bool = false;
+    if let Some(Monitoring::Sticky { node_uuid }) = &payload.monitoring {
         let active_node = tx
             .query_opt(
                 "SELECT node_id FROM cluster_nodes WHERE node_id = $1 AND op_status = 1",
-                &[&node_id],
+                &[node_uuid],
             )
             .await
             .ctx("validate monitored node")?;
 
-        if active_node.is_none() {
+        if let Some(node) = active_node {
+            let node_id = node.try_get::<_, Uuid>("node_id").map_err(|_| {
+                ResponseError::from_status(StatusCode::BAD_REQUEST)
+                    .with_title("node_id failed to parse")
+            })?;
+
+            monitored_by = Some(node_id);
+            sticky_monitored_by = true;
+        } else {
             return Err(ResponseError::from_status(StatusCode::BAD_REQUEST)
                 .with_title("Invalid monitored node")
-                .with_detail(format!("Node {} is not active", node_id)));
+                .with_detail(format!("Node {} is not active", node_uuid)));
         }
     }
 
@@ -117,8 +133,8 @@ pub async fn create_host(
             (payload.adm_status as i16).into(),
             payload.labels.clone().into(),
             chrono::Utc::now().into(),
-            payload.monitored_by.into(),
-            (payload.sticky_monitored_by && payload.monitored_by.is_some()).into(),
+            monitored_by.into(),
+            sticky_monitored_by.into(),
         ])
         .ctx("build insert query")?
         .build_postgres(PostgresQueryBuilder);
