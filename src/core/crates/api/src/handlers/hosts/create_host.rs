@@ -23,6 +23,10 @@ pub struct CreateHostRequest {
     #[schema(default = default_adm_status, value_type = i16)]
     pub adm_status: AdmStatus,
     pub labels: serde_json::Value,
+    pub monitored_by: Option<Uuid>,
+    #[serde(default)]
+    #[schema(default = false)]
+    pub sticky_monitored_by: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -35,6 +39,7 @@ pub struct CreateHostResponse {
     #[serde(serialize_with = "serialize_utc_as_local")]
     pub last_updated: DateTime<Utc>,
     pub monitored_by: Option<Uuid>,
+    pub sticky_monitored_by: bool,
 }
 
 /// Create a new host
@@ -68,6 +73,22 @@ pub async fn create_host(
 
     let tx = client.transaction().await.ctx("start transaction")?;
 
+    if let Some(node_id) = payload.monitored_by {
+        let active_node = tx
+            .query_opt(
+                "SELECT node_id FROM cluster_nodes WHERE node_id = $1 AND op_status = 1",
+                &[&node_id],
+            )
+            .await
+            .ctx("validate monitored node")?;
+
+        if active_node.is_none() {
+            return Err(ResponseError::from_status(StatusCode::BAD_REQUEST)
+                .with_title("Invalid monitored node")
+                .with_detail(format!("Node {} is not active", node_id)));
+        }
+    }
+
     // create host
     let id = Uuid::now_v7();
     let (sql, values) = DbQuery::insert()
@@ -78,6 +99,8 @@ pub async fn create_host(
             Hosts::AdmStatus,
             Hosts::Labels,
             Hosts::LastUpdated,
+            Hosts::MonitoredBy,
+            Hosts::StickyMonitoredBy,
         ])
         .returning(DbQuery::returning().columns([
             Hosts::HostId,
@@ -86,6 +109,7 @@ pub async fn create_host(
             Hosts::Labels,
             Hosts::LastUpdated,
             Hosts::MonitoredBy,
+            Hosts::StickyMonitoredBy,
         ]))
         .values([
             id.into(),
@@ -93,6 +117,8 @@ pub async fn create_host(
             (payload.adm_status as i16).into(),
             payload.labels.clone().into(),
             chrono::Utc::now().into(),
+            payload.monitored_by.into(),
+            (payload.sticky_monitored_by && payload.monitored_by.is_some()).into(),
         ])
         .ctx("build insert query")?
         .build_postgres(PostgresQueryBuilder);
@@ -131,5 +157,6 @@ fn row_to_db_host(row: &tokio_postgres::Row) -> Result<CreateHostResponse, Box<d
         labels: row.try_get(3)?,
         last_updated: row.try_get(4)?,
         monitored_by: row.try_get(5)?,
+        sticky_monitored_by: row.try_get(6)?,
     })
 }

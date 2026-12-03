@@ -27,6 +27,10 @@ pub struct UpdateHostRequest {
     #[schema(value_type = i16)]
     pub adm_status: AdmStatus,
     pub labels: serde_json::Value,
+    /// Omit to keep the current assignment; send null to remove it.
+    pub monitored_by: Option<Option<Uuid>>,
+    #[serde(default)]
+    pub sticky_monitored_by: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -39,6 +43,7 @@ pub struct UpdateHostResponse {
     #[serde(serialize_with = "serialize_utc_as_local")]
     pub last_updated: DateTime<Utc>,
     pub monitored_by: Option<Uuid>,
+    pub sticky_monitored_by: bool,
 }
 
 /// Update a host
@@ -74,6 +79,25 @@ pub async fn update_host(
 
     let client = state.db_pool.get().await.ctx("get database connection")?;
 
+    // check if monitoring payload id not null
+    if let Some(Some(node_id)) = payload.monitored_by {
+        // check active node
+        let active_node = client
+            .query_opt(
+                "SELECT node_id FROM cluster_nodes WHERE node_id = $1 AND op_status = 1",
+                &[&node_id],
+            )
+            .await
+            .ctx("validate monitored node")?;
+
+        // return when node is none/null
+        if active_node.is_none() {
+            return Err(ResponseError::from_status(StatusCode::BAD_REQUEST)
+                .with_title("Invalid monitored node")
+                .with_detail(format!("Node {} is not active", node_id)));
+        }
+    }
+
     let mut query = DbQuery::update();
     query
         .table(Hosts::Table)
@@ -85,11 +109,26 @@ pub async fn update_host(
             Hosts::Labels,
             Hosts::LastUpdated,
             Hosts::MonitoredBy,
+            Hosts::StickyMonitoredBy,
         ]))
         .value(Hosts::Name, payload.name)
         .value(Hosts::AdmStatus, payload.adm_status as i16)
         .value(Hosts::Labels, payload.labels)
         .value(Hosts::LastUpdated, chrono::Utc::now());
+
+    match payload.monitored_by {
+        Some(monitored_by) => {
+            query.value(Hosts::MonitoredBy, monitored_by).value(
+                Hosts::StickyMonitoredBy,
+                monitored_by.is_some() && payload.sticky_monitored_by.unwrap_or(false),
+            );
+        }
+        None => {
+            if let Some(sticky_monitored_by) = payload.sticky_monitored_by {
+                query.value(Hosts::StickyMonitoredBy, sticky_monitored_by);
+            }
+        }
+    }
 
     let (sql, values) = query.build_postgres(PostgresQueryBuilder);
 
@@ -117,5 +156,6 @@ fn row_to_db_host(row: &tokio_postgres::Row) -> Result<UpdateHostResponse, Box<d
         labels: row.try_get(3)?,
         last_updated: row.try_get(4)?,
         monitored_by: row.try_get(5)?,
+        sticky_monitored_by: row.try_get(6)?,
     })
 }
